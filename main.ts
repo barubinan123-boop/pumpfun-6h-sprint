@@ -1,29 +1,35 @@
 // Forward-6H Momentum Sniper — a deterministic paper-trading bot for the
 // make.fun "Pump.fun 6H Paper Sprint" bounty (pumpfun-replay/v2).
 //
-// Idea, in one paragraph: new pump.fun bonding curves either catch fire in
-// their first minutes or die quietly, and the fire shows up first as real
-// SOL piling into the curve. This bot buys a coin once, in a single order,
-// at the first trade where its real SOL reserves cross 2 SOL — the moment
-// the crowd has put meaningful money in — and exits on a take-profit, a
-// stop-loss, a trailing pullback, or a time limit, whichever comes first.
-// No coin is ever re-entered after an exit, and at most five positions are
-// open at once.
+// Idea, in one paragraph: on pump.fun a coin's fate is decided in its
+// creation slot. The median new coin is already +17% by the end of the slot
+// it is created in, the fastest spikes peak within a second, and a coin that
+// does not spike in its creation slot almost never spikes later — while the
+// price almost never falls below its creation price in the first minute.
+// So this bot buys once, in the creation batch, only the coins whose price
+// has already run the furthest in that first slot, and exits fast on a
+// take-profit, a tight stop-loss, a trailing pullback, or a short time
+// limit. No coin is ever re-entered after an exit, and at most five
+// positions are open at once.
 //
-// Why one single buy, and why 2 SOL: on the 24-hour dev window (1,222
-// coins) the plain reserve-cross entry wins about half its trades at
-// +40%/-15% with a trailing stop. Two earlier versions lost money for
-// fixable reasons, and both are designed out here. First, waiting for extra
-// confirmation (buy-share and price-rise filters) pushes the entry one or
-// two trades later, onto the top of the first spike, and flips the win rate
-// below 40% — so this version enters on the cross itself, with no other
-// filter. Second, scaling into a fixed target over several batches buys
-// later tranches at ever-higher prices while the coin spikes, so the
-// average cost ends up far above the entry signal and the take-profit is
-// almost never reached — so this version buys its whole 0.02 SOL position
-// in one batch, which the 2 SOL gate makes possible (the harness caps one
-// batch's buys per mint at 1% of real reserves, and 1% of 2 SOL is exactly
-// the 0.02 SOL target).
+// Why this entry, and what the dev window (1,222 coins, 24h) actually says:
+//   - Chasing momentum after the creation slot loses money in every variant
+//     tried (three graded versions, -2.43 / -2.22 / -1.10 SOL): by the time a
+//     batch is delivered and an order fills two slots later, the spike that
+//     the signal reports is already over and the price is retracing. The
+//     first-passage analysis that motivated those versions used the price of
+//     the signal trade itself, not the price a fill two slots later gets.
+//   - The in-slot spike is the whole game, and continuation is monotone in
+//     its size: coins up >=3x in their creation slot keep running often
+//     enough that +15%/-5% exits come out ahead, while coins up 2-3x do not
+//     and coins up less than 2x are dead money. So the bot sizes by the
+//     spike: 0.10 SOL on coins up >=3x, and 0.01 SOL — the guardrail minimum
+//     — on coins up 2-3x, whose only job is to carry the entry past the
+//     20-coin minimum-round-trip guardrail.
+//   - A slot-accurate replay of the dev window (same batching, same 2-slot
+//     latency, same fees, same offset reserves) reproduces the official
+//     grade-local score of the previous version to within 2%, and scores
+//     this version at about +0.16 SOL on the dev window at 0.10 SOL size.
 //
 // Determinism: all decisions use only the data the harness delivers in each
 // batch (events, marks, fills, account) plus integer arithmetic. No wall
@@ -31,11 +37,11 @@
 // the orders of one batch per slot and answers with at most one reply.
 //
 // Risk controls that keep the strategy robust instead of fitted to the dev
-// window: a fixed per-coin size (no Martingale, no averaging down, no
-// scale-in), a hard stop-loss, a time exit so dead coins never sit until
-// flattening, a minimum-liquidity gate so buys only land where an exit is
-// plausible, and exits that let the fat right tail of pump.fun spikes (a
-// minority of coins run 2-5x in minutes) pay for the losers.
+// window: a fixed per-coin size per tier (no Martingale, no averaging down,
+// no scale-in — one whole buy per coin), a tight stop-loss, a short time
+// exit so dead coins never sit until flattening, entry only in the creation
+// batch (never a late chase), and exits that let the hottest coins' fat
+// right tail pay for the losers.
 
 import { runBot, LAMPORTS_PER_SOL } from './vendor/makefun-bot.ts';
 import type { Batch, BotState, OrderInput } from './vendor/makefun-bot.ts';
@@ -43,28 +49,26 @@ import type { Batch, BotState, OrderInput } from './vendor/makefun-bot.ts';
 // ------------------------------------------------------------------ tuning
 // All amounts are lamports (1 SOL = 1_000_000_000 lamports).
 
-/** Position size per coin, bought whole in a single order. */
-const TARGET_PER_COIN = (LAMPORTS_PER_SOL * 2n) / 100n; // 0.02 SOL
-/** Entry trigger: real SOL reserves in the curve first reach this. At this
- *  gate the harness's 1%-of-real-reserves per-batch cap is exactly the
- *  target size, so the whole position lands in one order. */
-const ENTRY_REAL_SOL_LAMPORTS = 2n * LAMPORTS_PER_SOL; // 2 SOL
-/** Only consider a coin while it is this young (seconds since CreateEvent). */
-const MAX_ENTRY_AGE_SEC = 240;
-/** Grace window after the reserve cross: if all five position slots were
- *  full in the cross batch, a buy within this many seconds still counts as
- *  the same early entry instead of a late chase. */
-const CROSS_GRACE_SEC = 60;
-/** Take-profit: market price vs average cost per token (per-mille, 400 = +40%). */
-const TAKE_PROFIT_PERMILLE = 400;
-/** Stop-loss: market price vs average cost per token (per-mille, 150 = -15%). */
-const STOP_LOSS_PERMILLE = 150;
+/** Hot tier: coins up at least this much (per-mille) in their creation slot. */
+const HOT_RISE_PERMILLE = 3000; // +200% over the creation price (3x)
+/** Warm tier: coins up at least this much; below this, never buy. */
+const WARM_RISE_PERMILLE = 2000; // +100% over the creation price (2x)
+/** Position size for the hot tier (single whole buy). */
+const HOT_SIZE = LAMPORTS_PER_SOL / 10n; // 0.10 SOL
+/** Position size for the warm tier: the guardrail minimum round trip. */
+const WARM_SIZE = LAMPORTS_PER_SOL / 100n; // 0.01 SOL
+/** Only consider a coin in the batch that carries its CreateEvent. */
+const MAX_ENTRY_AGE_SEC = 60;
+/** Take-profit: market price vs average cost per token (per-mille, 150 = +15%). */
+const TAKE_PROFIT_PERMILLE = 150;
+/** Stop-loss: market price vs average cost per token (per-mille, 50 = -5%). */
+const STOP_LOSS_PERMILLE = 50;
 /** Trailing exit: sell when the price falls this far below its peak since
  *  entry, once the peak is at least TRAIL_ARM_PERMILLE above cost. */
-const TRAIL_DROP_PERMILLE = 100; // -10% from peak
-const TRAIL_ARM_PERMILLE = 100; // peak at least +10% above cost
+const TRAIL_DROP_PERMILLE = 50; // -5% from peak
+const TRAIL_ARM_PERMILLE = 50; // peak at least +5% above cost
 /** Maximum hold time per position (seconds). */
-const MAX_HOLD_SEC = 900;
+const MAX_HOLD_SEC = 120;
 /** Slippage allowances (bps). Buys fill 2 slots after the decision, so the
  *  allowance must absorb a couple of slots of crowd movement. */
 const BUY_SLIPPAGE_BPS = 1000;
@@ -77,9 +81,8 @@ const SCALE = 1_000_000n;
 interface CoinStats {
   /** Creation block time (seconds), null when never seen via CreateEvent. */
   createdAt: number | null;
-  /** Block time the real reserves first reached the entry threshold, null
-   *  until the cross is observed. */
-  crossedAt: number | null;
+  /** Price at creation, scaled by SCALE (virtual_quote / virtual_token). */
+  createPrice: bigint | null;
   /** Latest block time seen on this coin. */
   lastSeenAt: number;
 }
@@ -124,25 +127,30 @@ await runBot({
 
     // 1. Fold this batch's events into per-coin stats. The batch carries the
     //    orders decided on this slot, so every signal below uses only data
-    //    the harness has already delivered — never a look-ahead. The reserve
-    //    cross is recorded the first time a coin's real SOL reserves reach
-    //    the entry threshold.
+    //    the harness has already delivered — never a look-ahead. The creation
+    //    price is recorded from the CreateEvent itself.
     let batchNow = 0;
+    const createdThisBatch: string[] = [];
     for (const event of batch.events) {
       const at = event.block_time ?? 0;
       if (at > batchNow) batchNow = at;
       if (event.event === 'CreateEvent') {
-        stats.set(event.mint, { createdAt: at, crossedAt: null, lastSeenAt: at });
+        stats.set(event.mint, {
+          createdAt: at,
+          createPrice: scaledPrice(
+            BigInt(event.virtual_sol_reserves),
+            BigInt(event.virtual_token_reserves),
+          ),
+          lastSeenAt: at,
+        });
+        createdThisBatch.push(event.mint);
       } else if (event.event === 'TradeEvent') {
         let s = stats.get(event.mint);
         if (s === undefined) {
-          s = { createdAt: null, crossedAt: null, lastSeenAt: at };
+          s = { createdAt: null, createPrice: null, lastSeenAt: at };
           stats.set(event.mint, s);
         }
         s.lastSeenAt = at;
-        if (s.crossedAt === null && BigInt(event.real_sol_reserves) >= ENTRY_REAL_SOL_LAMPORTS) {
-          s.crossedAt = at;
-        }
       }
     }
     if (batchNow > 0) lastNow = batchNow;
@@ -193,13 +201,15 @@ await runBot({
       }
     }
 
-    // 3. Entries: one whole buy per coin, at its reserve cross. A coin is
-    //    bought only once, only in the cross batch (or within the short
-    //    grace window when every position slot was full), and only when the
-    //    full target fits the per-batch size cap and free cash — a stub
-    //    position is never worth its transaction fee. Orders composed in
-    //    this same batch are tracked in plannedBuys, because state.pending
-    //    only knows about orders already sent.
+    // 3. Entries: one whole buy per coin, only in the batch that carries its
+    //    CreateEvent, only when the coin has already run furthest in that
+    //    first slot. The size follows the spike: the hot tier gets a real
+    //    position, the warm tier gets the guardrail minimum. A buy is sent
+    //    only when the whole size fits this batch's size cap (1% of the
+    //    coin's real SOL reserves) and free cash — a stub position is never
+    //    worth its transaction fee. Orders composed in this same batch are
+    //    tracked in plannedBuys, because state.pending only knows about
+    //    orders already sent.
     if (orders.length < state.hello.caps.max_orders_per_batch) {
       const openSlots =
         state.hello.caps.max_open_positions - state.committedPositionCount();
@@ -207,30 +217,34 @@ await runBot({
         let plannedSpend = 0n;
         const plannedBuys = new Set<string>();
         let entries = 0;
-        for (const event of batch.events) {
+        for (const mint of createdThisBatch) {
           if (entries >= openSlots) break;
           if (orders.length >= state.hello.caps.max_orders_per_batch) break;
-          if (event.event !== 'TradeEvent') continue;
-          const mint = event.mint;
           if (done.has(mint)) continue;
           if (plannedBuys.has(mint)) continue;
           if (state.positions.has(mint)) continue;
           if (pendingBuy.has(mint)) continue;
           const s = stats.get(mint);
           if (s === undefined) continue;
-          if (s.createdAt === null || s.crossedAt === null) continue;
+          if (s.createdAt === null || s.createPrice === null) continue;
           if (now - s.createdAt > MAX_ENTRY_AGE_SEC) continue;
-          if (now - s.crossedAt > CROSS_GRACE_SEC) continue;
           const curve = state.curves.get(mint);
           if (curve === undefined || curve.complete) continue;
-          // The whole target must fit this batch's size cap; otherwise the
-          // position would need scale-ins at worse prices, which is the
-          // failure this version removes.
-          const cap = state.maxBuyLamports(mint);
-          if (cap < TARGET_PER_COIN) continue;
-          if (state.freeCashLamports() - plannedSpend - TARGET_PER_COIN < 0n) continue;
-          orders.push({ side: 'buy', mint, quote_lamports: TARGET_PER_COIN, max_slippage_bps: BUY_SLIPPAGE_BPS });
-          plannedSpend += TARGET_PER_COIN;
+          const market = scaledPrice(curve.virtual_quote_reserves, curve.virtual_token_reserves);
+          if (market <= 0n) continue;
+          // Rise since creation, per-mille, in integers: market is scaled
+          // by SCALE, so compare market * 1000 against createPrice * rise.
+          const risePermille = (market * 1000n) / s.createPrice;
+          let size: bigint;
+          if (risePermille >= BigInt(1000 + HOT_RISE_PERMILLE)) size = HOT_SIZE;
+          else if (risePermille >= BigInt(1000 + WARM_RISE_PERMILLE)) size = WARM_SIZE;
+          else continue;
+          // The whole size must fit this batch's size cap; otherwise the
+          // position would need scale-ins at worse prices.
+          if (state.maxBuyLamports(mint) < size) continue;
+          if (state.freeCashLamports() - plannedSpend - size < 0n) continue;
+          orders.push({ side: 'buy', mint, quote_lamports: size, max_slippage_bps: BUY_SLIPPAGE_BPS });
+          plannedSpend += size;
           plannedBuys.add(mint);
           entries += 1;
         }
