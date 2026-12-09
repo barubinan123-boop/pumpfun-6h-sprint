@@ -49,10 +49,11 @@ import type { Batch, BotState, OrderInput } from './vendor/makefun-bot.ts';
 // ------------------------------------------------------------------ tuning
 // All amounts are lamports (1 SOL = 1_000_000_000 lamports).
 
-/** Hot tier: coins up at least this much (per-mille) in their creation slot. */
-const HOT_RISE_PERMILLE = 3000; // +200% over the creation price (3x)
+/** Hot tier: coins up at least this much (rise multiple x1000) in their
+ *  creation slot: 3000 = 3x the creation price. */
+const HOT_RISE_PERMILLE = 3000; // 3x the creation price
 /** Warm tier: coins up at least this much; below this, never buy. */
-const WARM_RISE_PERMILLE = 2000; // +100% over the creation price (2x)
+const WARM_RISE_PERMILLE = 2000; // 2x the creation price
 /** Position size for the hot tier (single whole buy). */
 const HOT_SIZE = LAMPORTS_PER_SOL / 10n; // 0.10 SOL
 /** Position size for the warm tier: the guardrail minimum round trip. */
@@ -232,12 +233,13 @@ await runBot({
           if (curve === undefined || curve.complete) continue;
           const market = scaledPrice(curve.virtual_quote_reserves, curve.virtual_token_reserves);
           if (market <= 0n) continue;
-          // Rise since creation, per-mille, in integers: market is scaled
-          // by SCALE, so compare market * 1000 against createPrice * rise.
+          // Rise since creation, as a multiple x1000 in integers: market
+          // and createPrice are both scaled by SCALE, so market * 1000 /
+          // createPrice is 1000 at creation, 3000 at 3x, and so on.
           const risePermille = (market * 1000n) / s.createPrice;
           let size: bigint;
-          if (risePermille >= BigInt(1000 + HOT_RISE_PERMILLE)) size = HOT_SIZE;
-          else if (risePermille >= BigInt(1000 + WARM_RISE_PERMILLE)) size = WARM_SIZE;
+          if (risePermille >= BigInt(HOT_RISE_PERMILLE)) size = HOT_SIZE;
+          else if (risePermille >= BigInt(WARM_RISE_PERMILLE)) size = WARM_SIZE;
           else continue;
           // The whole size must fit this batch's size cap; otherwise the
           // position would need scale-ins at worse prices.
