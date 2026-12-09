@@ -3,20 +3,27 @@
 //
 // Idea, in one paragraph: new pump.fun bonding curves either catch fire in
 // their first minutes or die quietly, and the fire shows up first as real
-// SOL piling into the curve. This bot buys at the first trade where a new
-// coin's real SOL reserves cross 0.5 SOL — the moment the crowd has put
-// meaningful money in — scales into a small fixed-size position, and exits
-// on a take-profit, a stop-loss, a trailing pullback, or a time limit,
-// whichever comes first. No coin is ever re-entered after an exit, and at
-// most five positions are open at once.
+// SOL piling into the curve. This bot buys a coin once, in a single order,
+// at the first trade where its real SOL reserves cross 2 SOL — the moment
+// the crowd has put meaningful money in — and exits on a take-profit, a
+// stop-loss, a trailing pullback, or a time limit, whichever comes first.
+// No coin is ever re-entered after an exit, and at most five positions are
+// open at once.
 //
-// Why this entry, and not a filtered one: on the 24-hour dev window (1,222
-// coins) the plain reserve-cross entry wins about 55-60% of its trades at
-// +40%/-15%, while waiting for extra confirmation (buy-share and price-rise
-// filters) pushes the entry one or two trades later, onto the top of the
-// first spike, and flips the win rate below 40%. Entry timing is the edge
-// here, so the bot enters on the cross itself and spends its strictness on
-// the exits instead.
+// Why one single buy, and why 2 SOL: on the 24-hour dev window (1,222
+// coins) the plain reserve-cross entry wins about half its trades at
+// +40%/-15% with a trailing stop. Two earlier versions lost money for
+// fixable reasons, and both are designed out here. First, waiting for extra
+// confirmation (buy-share and price-rise filters) pushes the entry one or
+// two trades later, onto the top of the first spike, and flips the win rate
+// below 40% — so this version enters on the cross itself, with no other
+// filter. Second, scaling into a fixed target over several batches buys
+// later tranches at ever-higher prices while the coin spikes, so the
+// average cost ends up far above the entry signal and the take-profit is
+// almost never reached — so this version buys its whole 0.02 SOL position
+// in one batch, which the 2 SOL gate makes possible (the harness caps one
+// batch's buys per mint at 1% of real reserves, and 1% of 2 SOL is exactly
+// the 0.02 SOL target).
 //
 // Determinism: all decisions use only the data the harness delivers in each
 // batch (events, marks, fills, account) plus integer arithmetic. No wall
@@ -24,12 +31,11 @@
 // the orders of one batch per slot and answers with at most one reply.
 //
 // Risk controls that keep the strategy robust instead of fitted to the dev
-// window: a fixed per-coin target size (no Martingale, no averaging down —
-// scale-ins only while the position is not underwater), a hard stop-loss, a
-// time exit so dead coins never sit until flattening, a minimum-liquidity
-// gate so buys only land where an exit is plausible, and exits that let the
-// fat right tail of pump.fun spikes (a minority of coins run 2-5x in
-// minutes) pay for the losers.
+// window: a fixed per-coin size (no Martingale, no averaging down, no
+// scale-in), a hard stop-loss, a time exit so dead coins never sit until
+// flattening, a minimum-liquidity gate so buys only land where an exit is
+// plausible, and exits that let the fat right tail of pump.fun spikes (a
+// minority of coins run 2-5x in minutes) pay for the losers.
 
 import { runBot, LAMPORTS_PER_SOL } from './vendor/makefun-bot.ts';
 import type { Batch, BotState, OrderInput } from './vendor/makefun-bot.ts';
@@ -37,12 +43,12 @@ import type { Batch, BotState, OrderInput } from './vendor/makefun-bot.ts';
 // ------------------------------------------------------------------ tuning
 // All amounts are lamports (1 SOL = 1_000_000_000 lamports).
 
-/** Target spend per coin, built up in tranches across batches. */
-const TARGET_PER_COIN = (LAMPORTS_PER_SOL * 5n) / 100n; // 0.05 SOL
-/** Smallest single buy worth paying a transaction fee for. */
-const MIN_TRANCHE = (LAMPORTS_PER_SOL * 5n) / 1000n; // 0.005 SOL
-/** Entry trigger: real SOL reserves in the curve first reach this. */
-const ENTRY_REAL_SOL_LAMPORTS = LAMPORTS_PER_SOL / 2n; // 0.5 SOL
+/** Position size per coin, bought whole in a single order. */
+const TARGET_PER_COIN = (LAMPORTS_PER_SOL * 2n) / 100n; // 0.02 SOL
+/** Entry trigger: real SOL reserves in the curve first reach this. At this
+ *  gate the harness's 1%-of-real-reserves per-batch cap is exactly the
+ *  target size, so the whole position lands in one order. */
+const ENTRY_REAL_SOL_LAMPORTS = 2n * LAMPORTS_PER_SOL; // 2 SOL
 /** Only consider a coin while it is this young (seconds since CreateEvent). */
 const MAX_ENTRY_AGE_SEC = 240;
 /** Grace window after the reserve cross: if all five position slots were
@@ -146,13 +152,10 @@ await runBot({
     //    stop-loss, trailing pullback and the time limit. A position with a
     //    sell already in flight is left alone.
     const pendingSell = new Set<string>();
-    const pendingBuy = new Map<string, bigint>();
+    const pendingBuy = new Set<string>();
     for (const p of state.pending.values()) {
       if (p.order.side === 'sell') pendingSell.add(p.order.mint);
-      else {
-        const prev = pendingBuy.get(p.order.mint) ?? 0n;
-        pendingBuy.set(p.order.mint, prev + BigInt(p.order.quote_lamports));
-      }
+      else pendingBuy.add(p.order.mint);
     }
 
     for (const [mint, holding] of state.positions) {
@@ -190,14 +193,13 @@ await runBot({
       }
     }
 
-    // 3. Entries: buy a coin at its reserve cross, and scale in while it is
-    //    still young. Buys are tranches toward the fixed per-coin target,
-    //    capped at 1% of the coin's real SOL reserve per batch by the
-    //    harness, and never larger than free cash. Orders composed in this
-    //    same batch are tracked in plannedSpend and plannedBuys, because
-    //    state.freeCashLamports and state.pending only know about orders
-    //    already sent — sending two buys for one mint in one batch would
-    //    breach the per-batch size cap and get the second one rejected.
+    // 3. Entries: one whole buy per coin, at its reserve cross. A coin is
+    //    bought only once, only in the cross batch (or within the short
+    //    grace window when every position slot was full), and only when the
+    //    full target fits the per-batch size cap and free cash — a stub
+    //    position is never worth its transaction fee. Orders composed in
+    //    this same batch are tracked in plannedBuys, because state.pending
+    //    only knows about orders already sent.
     if (orders.length < state.hello.caps.max_orders_per_batch) {
       const openSlots =
         state.hello.caps.max_open_positions - state.committedPositionCount();
@@ -212,6 +214,8 @@ await runBot({
           const mint = event.mint;
           if (done.has(mint)) continue;
           if (plannedBuys.has(mint)) continue;
+          if (state.positions.has(mint)) continue;
+          if (pendingBuy.has(mint)) continue;
           const s = stats.get(mint);
           if (s === undefined) continue;
           if (s.createdAt === null || s.crossedAt === null) continue;
@@ -219,31 +223,14 @@ await runBot({
           if (now - s.crossedAt > CROSS_GRACE_SEC) continue;
           const curve = state.curves.get(mint);
           if (curve === undefined || curve.complete) continue;
-
-          if (state.positions.has(mint)) {
-            // Scale-in: top up an existing position toward the fixed target,
-            // but never while it is underwater — no averaging down.
-            const holding = state.positions.get(mint);
-            if (holding === undefined) continue;
-            const spent = holding.cost_lamports + (pendingBuy.get(mint) ?? 0n);
-            if (spent >= TARGET_PER_COIN) continue;
-            const market = scaledPrice(curve.virtual_quote_reserves, curve.virtual_token_reserves);
-            if (market <= 0n) continue;
-            const costPerToken = (holding.cost_lamports * SCALE) / holding.token_amount;
-            if (market < costPerToken) continue;
-            const size = buySize(state, mint, TARGET_PER_COIN - spent, plannedSpend);
-            if (size >= MIN_TRANCHE) {
-              orders.push({ side: 'buy', mint, quote_lamports: size, max_slippage_bps: BUY_SLIPPAGE_BPS });
-              plannedSpend += size;
-              plannedBuys.add(mint);
-            }
-            continue;
-          }
-          if (pendingBuy.has(mint)) continue;
-          const size = buySize(state, mint, TARGET_PER_COIN, plannedSpend);
-          if (size < MIN_TRANCHE) continue;
-          orders.push({ side: 'buy', mint, quote_lamports: size, max_slippage_bps: BUY_SLIPPAGE_BPS });
-          plannedSpend += size;
+          // The whole target must fit this batch's size cap; otherwise the
+          // position would need scale-ins at worse prices, which is the
+          // failure this version removes.
+          const cap = state.maxBuyLamports(mint);
+          if (cap < TARGET_PER_COIN) continue;
+          if (state.freeCashLamports() - plannedSpend - TARGET_PER_COIN < 0n) continue;
+          orders.push({ side: 'buy', mint, quote_lamports: TARGET_PER_COIN, max_slippage_bps: BUY_SLIPPAGE_BPS });
+          plannedSpend += TARGET_PER_COIN;
           plannedBuys.add(mint);
           entries += 1;
         }
@@ -263,18 +250,3 @@ await runBot({
     );
   },
 });
-
-/** Largest buy this batch for a mint: the harness cap, the remaining target,
- *  and free cash after orders already planned in this batch, whichever is
- *  smallest. Never over the per-batch cap. */
-function buySize(state: BotState, mint: string, remaining: bigint, plannedSpend: bigint): bigint {
-  const cap = state.maxBuyLamports(mint);
-  let size = remaining;
-  if (size > cap) size = cap;
-  const free = state.freeCashLamports() - plannedSpend;
-  // Keep a small cash buffer so exits and fees always have room.
-  const usable = free - MIN_TRANCHE;
-  if (size > usable) size = usable;
-  if (size < 0n) size = 0n;
-  return size;
-}
